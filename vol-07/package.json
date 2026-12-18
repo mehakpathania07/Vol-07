@@ -1,0 +1,34 @@
+{
+  "name": "vol-07",
+  "version": "1.0.0",
+  "description": "VOL-07 — MUSIC BEYOND SOUND | Custom modular Discord music bot.",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js",
+    "deploy:commands": "node src/deploy/registerCommands.js",
+    "voice:check": "node src/utils/voiceCheck.js --report"
+  },
+  "keywords": [
+    "discord",
+    "discord.js",
+    "music-bot",
+    "voice",
+    "vol-07"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@discordjs/voice": "^0.18.0",
+    "better-sqlite3": "^11.8.1",
+    "discord.js": "^14.16.3",
+    "dotenv": "^16.4.7",
+    "ffmpeg-static": "^5.2.0",
+    "libsodium-wrappers": "^0.7.15",
+    "opusscript": "^0.1.1",
+    "prism-media": "^1.3.5"
+  }
+}

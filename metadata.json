@@ -1,0 +1,6 @@
+{
+  "name": "VOL-07",
+  "description": "VOL-07 — MUSIC BEYOND SOUND | Custom Discord Music Bot",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
