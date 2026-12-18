@@ -41,12 +41,20 @@ export function buildNowPlayingMessage(queue) {
   const statusTag = queue.isPaused() ? 'PAUSED' : track.isAutoplay ? 'AUTOPLAY' : 'NOW PLAYING';
   const nextTrack = queue.tracks[0];
 
+  const warningLines = [];
+  if (track._voiceWarning) {
+    warningLines.push(`> **Audio Notice:** ${track._voiceWarning}`);
+  } else if (queue.volume === 0) {
+    warningLines.push('> **Audio Notice:** Volume is set to `0%`. Use `/volume` or `Vol +10` to turn it up.');
+  }
+
   embed
     .setTitle(`${BRAND.name}  //  ${statusTag}`)
     .setDescription(
       `**${titleLine}**\n` +
         `${truncate(track.artist, 80)}\n\n` +
-        `\`${formatDuration(elapsed)}\` ${progress} \`${formatDuration(track.duration)}\``
+        `\`${formatDuration(elapsed)}\` ${progress} \`${formatDuration(track.duration)}\`` +
+        (warningLines.length > 0 ? `\n\n${warningLines.join('\n')}` : '')
     )
     .addFields(
       { name: 'Volume', value: `\`${queue.volume}%\``, inline: true },

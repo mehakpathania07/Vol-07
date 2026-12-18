@@ -1,7 +1,7 @@
 import { logger } from '../../utils/logger.js';
 import {
   getAudiusTrending,
-  resolveAudiusStreamUrl,
+  resolveVerifiedAudiusStreamUrl,
   searchAudiusTracks,
 } from './audiusProvider.js';
 import { tryParseDirectAudioUrl } from './directUrlProvider.js';
@@ -65,7 +65,7 @@ export async function resolveStreamUrl(track) {
     return validated?.streamUrl ?? null;
   }
   if (track.provider === 'audius') {
-    if (track.id) return resolveAudiusStreamUrl(track.id);
+    if (track.id) return resolveVerifiedAudiusStreamUrl(track.id);
     return track.streamUrl ?? null;
   }
   if (track.provider === 'jamendo') {

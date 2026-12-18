@@ -97,3 +97,56 @@ export async function getAudiusTrending(genre = null, limit = 10) {
 export function resolveAudiusStreamUrl(trackId) {
   return `${AUDIUS_API_BASE}/tracks/${encodeURIComponent(trackId)}/stream?app_name=${encodeURIComponent(env.AUDIUS_APP_NAME)}`;
 }
+
+/**
+ * Resolves Audius redirects and verifies that the final stream URL returns
+ * HTTP 200/206 playable audio before handing it to FFmpeg.
+ *
+ * @param {string} trackId
+ * @returns {Promise<string>}
+ */
+export async function resolveVerifiedAudiusStreamUrl(trackId) {
+  let currentUrl = resolveAudiusStreamUrl(trackId);
+
+  for (let hop = 0; hop < 4; hop += 1) {
+    const response = await fetch(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        Range: 'bytes=0-1023',
+        Accept: 'audio/*,*/*;q=0.8',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) {
+        throw new Error(`Audius stream redirect (HTTP ${response.status}) missing Location header.`);
+      }
+      currentUrl = new URL(location, currentUrl).href;
+      await response.body?.cancel().catch(() => {});
+      continue;
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    await response.body?.cancel().catch(() => {});
+
+    if (response.status === 405 || response.status === 416) {
+      // Node does not support Range probe on this edge; let FFmpeg open the resolved URL directly
+      return currentUrl;
+    }
+
+    if (!response.ok && response.status !== 206) {
+      throw new Error(`Audius audio stream returned HTTP ${response.status}.`);
+    }
+
+    if (contentType && (contentType.includes('text/html') || contentType.includes('application/json'))) {
+      throw new Error(`Audius stream returned non-audio content (${contentType}).`);
+    }
+
+    return currentUrl;
+  }
+
+  return currentUrl;
+}

@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { PassThrough } from 'node:stream';
 import {
   AudioPlayerStatus,
   NoSubscriberBehavior,
@@ -9,6 +11,7 @@ import {
   entersState,
   joinVoiceChannel,
 } from '@discordjs/voice';
+import { PermissionFlagsBits } from 'discord.js';
 import ffmpegStatic from 'ffmpeg-static';
 import { getGuildSettings, saveGuildSettings } from '../database/db.js';
 import { findAutoplayTrack, resolveStreamUrl } from '../providers/music/musicProvider.js';
@@ -17,9 +20,118 @@ import { logger } from '../utils/logger.js';
 const IDLE_DISCONNECT_MS = 3 * 60 * 1000;
 const EMPTY_CHANNEL_DISCONNECT_MS = 30 * 1000;
 const MAX_RECENT_HISTORY = 25;
+const FIRST_PCM_TIMEOUT_MS = 12_000;
+const PLAYING_STATE_TIMEOUT_MS = 10_000;
+const PACKET_DIAG_DELAY_MS = 1_500;
 
 function getFfmpegBinary() {
   return process.env.FFMPEG_PATH || ffmpegStatic;
+}
+
+function getNetworkSnapshot(connection) {
+  const netState = connection?.state?.networking?.state;
+  const cd = netState?.connectionData;
+  const dave = netState?.dave;
+  return {
+    encryptionMode: cd?.encryptionMode ?? 'none',
+    packetsPlayed: typeof cd?.packetsPlayed === 'number' ? cd.packetsPlayed : 0,
+    speaking: Boolean(cd?.speaking),
+    daveProtocol: dave?.protocolVersion ?? 0,
+    daveReady: Boolean(dave?.session?.ready),
+    daveStatus: dave?.session?.status ?? 'n/a',
+  };
+}
+
+function inspectVoicePermissions(guild, voiceChannelId) {
+  const me = guild?.members?.me;
+  const voiceState = me?.voice ?? null;
+  const channel = voiceChannelId ? guild?.channels?.cache?.get(voiceChannelId) : null;
+  const perms = channel && me ? channel.permissionsFor(me) : null;
+  const speakPerm = perms ? perms.has(PermissionFlagsBits.Speak) : true;
+  const selfMute = Boolean(voiceState?.selfMute);
+  const serverMute = Boolean(voiceState?.serverMute);
+  const suppress = Boolean(voiceState?.suppress);
+
+  const warnings = [];
+  if (serverMute) {
+    warnings.push('VOL-07 is **server-muted** in this voice channel. Unmute the bot to hear audio.');
+  }
+  if (selfMute) {
+    warnings.push('VOL-07 is **self-muted** in voice.');
+  }
+  if (suppress) {
+    warnings.push('VOL-07 is **suppressed** in this Stage channel. Invite it to speak to hear audio.');
+  }
+  if (!speakPerm) {
+    warnings.push('VOL-07 is missing the **Speak** permission in this voice channel.');
+  }
+
+  return {
+    selfMute,
+    serverMute,
+    suppress,
+    speakPerm,
+    warningText: warnings.length > 0 ? warnings.join(' ') : null,
+  };
+}
+
+function waitForFirstPcmChunk(ffmpegProc, timeoutMs, getStderr) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      ffmpegProc.stdout.removeListener('data', onData);
+      ffmpegProc.stdout.removeListener('error', onError);
+      ffmpegProc.removeListener('error', onError);
+      ffmpegProc.removeListener('close', onClose);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onData = (chunk) => {
+      if (!chunk || chunk.length === 0) return;
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(chunk);
+    };
+
+    const onError = (err) => {
+      fail(new Error(`FFmpeg failed to start: ${err.message}`));
+    };
+
+    const onClose = (code, signal) => {
+      const detail = getStderr().trim();
+      fail(
+        new Error(
+          detail
+            ? `FFmpeg exited before producing audio (code ${code ?? signal}): ${detail.slice(0, 240)}`
+            : `Audio stream ended before producing PCM data (FFmpeg code ${code ?? signal}).`
+        )
+      );
+    };
+
+    const timer = setTimeout(() => {
+      const detail = getStderr().trim();
+      fail(
+        new Error(
+          detail
+            ? `Timed out waiting for audio data from stream: ${detail.slice(0, 240)}`
+            : `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for audio data from stream.`
+        )
+      );
+    }, timeoutMs);
+
+    ffmpegProc.stdout.once('data', onData);
+    ffmpegProc.stdout.once('error', onError);
+    ffmpegProc.once('error', onError);
+    ffmpegProc.once('close', onClose);
+  });
 }
 
 class GuildQueue {
@@ -28,8 +140,10 @@ class GuildQueue {
 
     this.guildId = guildId;
     this.textChannel = textChannel ?? null;
+    this.guild = textChannel?.guild ?? null;
     this.voiceChannelId = null;
     this.connection = null;
+    this.subscription = null;
     this.player = createAudioPlayer({
       behaviors: {
         noSubscriber: NoSubscriberBehavior.Pause,
@@ -39,6 +153,7 @@ class GuildQueue {
     this.tracks = [];
     this.currentTrack = null;
     this.currentResource = null;
+    this.currentStream = null;
     this.ffmpegProcess = null;
     this.recentTrackKeys = [];
 
@@ -52,9 +167,11 @@ class GuildQueue {
 
     this.stopping = false;
     this.skipping = false;
+    this.startingTrack = false;
     this.advancing = false;
     this.idleTimer = null;
     this.emptyTimer = null;
+    this.diagTimer = null;
     this.onTrackStart = null;
     this.onTrackError = null;
     this.onQueueEmpty = null;
@@ -63,12 +180,31 @@ class GuildQueue {
   }
 
   #bindPlayerEvents() {
+    this.player.on('stateChange', (oldState, newState) => {
+      logger.info(
+        'AudioPlayer',
+        `[${this.guildId}] State: ${oldState.status} -> ${newState.status} (playable=${this.player.playable.length}, subs=${this.player.subscribers.length})`
+      );
+
+      if (newState.status === AudioPlayerStatus.AutoPaused) {
+        logger.warn(
+          'AudioPlayer',
+          `[${this.guildId}] Entered AutoPaused — voice connection is not Ready or player is not subscribed.`
+        );
+      }
+    });
+
     this.player.on(AudioPlayerStatus.Idle, () => {
+      this.#clearDiagTimer();
       this.#killFfmpeg();
       this.currentResource = null;
       this.pausedAt = null;
       this.totalPausedMs = 0;
       this.playbackStartedAt = null;
+
+      if (this.startingTrack) {
+        return;
+      }
 
       if (this.stopping) {
         this.stopping = false;
@@ -97,9 +233,14 @@ class GuildQueue {
 
     this.player.on('error', (error) => {
       const failedTrack = this.currentTrack;
-      logger.error('AudioPlayer', `Playback error in guild ${this.guildId}.`, error);
+      logger.error('AudioPlayer', `[${this.guildId}] Playback error.`, error);
+      this.#clearDiagTimer();
       this.#killFfmpeg();
       this.currentResource = null;
+
+      if (this.startingTrack) {
+        return;
+      }
 
       if (typeof this.onTrackError === 'function' && failedTrack) {
         void this.onTrackError(this, failedTrack, error);
@@ -111,14 +252,36 @@ class GuildQueue {
     });
   }
 
+  #clearDiagTimer() {
+    if (this.diagTimer) {
+      clearTimeout(this.diagTimer);
+      this.diagTimer = null;
+    }
+  }
+
   #killFfmpeg() {
+    if (this.currentStream) {
+      const stream = this.currentStream;
+      this.currentStream = null;
+      try {
+        stream.removeAllListeners('error');
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+      } catch {
+        // Ignore stream teardown errors
+      }
+    }
+
     if (this.ffmpegProcess) {
       const proc = this.ffmpegProcess;
       this.ffmpegProcess = null;
       try {
+        proc.stdout?.removeAllListeners('data');
         proc.stdout?.removeAllListeners('error');
         proc.stderr?.removeAllListeners('data');
         proc.removeAllListeners('error');
+        proc.removeAllListeners('close');
         if (!proc.killed) {
           proc.kill('SIGKILL');
         }
@@ -136,6 +299,54 @@ class GuildQueue {
     if (this.recentTrackKeys.length > MAX_RECENT_HISTORY) {
       this.recentTrackKeys.shift();
     }
+  }
+
+  #ensureSubscribed() {
+    if (!this.connection || this.connection.state.status === VoiceConnectionStatus.Destroyed) {
+      return false;
+    }
+    const alreadySubscribed = this.player.subscribers.some(
+      (sub) => sub.connection === this.connection
+    );
+    if (!alreadySubscribed) {
+      this.subscription = this.connection.subscribe(this.player);
+      logger.info(
+        'Voice',
+        `[${this.guildId}] Subscribed AudioPlayer to VoiceConnection (playable=${this.player.playable.length}).`
+      );
+    }
+    return this.player.subscribers.length > 0;
+  }
+
+  #schedulePacketDiagnostics(track, initialPackets, getPcmBytes) {
+    this.#clearDiagTimer();
+    this.diagTimer = setTimeout(() => {
+      if (this.currentTrack !== track) return;
+      const net = getNetworkSnapshot(this.connection);
+      const packetsDelta = Math.max(0, net.packetsPlayed - initialPackets);
+      const pcmBytes = getPcmBytes();
+      const perms = inspectVoicePermissions(this.guild, this.voiceChannelId);
+
+      const summary =
+        `[${this.guildId}] voice=${this.connection?.state?.status ?? 'none'} | ` +
+        `player=${this.player.state.status} | subs=${this.player.subscribers.length} | ` +
+        `playable=${this.player.playable.length} | packetsDelta=${packetsDelta} (total=${net.packetsPlayed}) | ` +
+        `pcmBytes=${pcmBytes} | enc=${net.encryptionMode} | dave=v${net.daveProtocol}(ready:${net.daveReady},status:${net.daveStatus}) | ` +
+        `speaking=${net.speaking} | vol=${this.volume}% | selfMute=${perms.selfMute} | serverMute=${perms.serverMute} | ` +
+        `suppress=${perms.suppress} | speakPerm=${perms.speakPerm}`;
+
+      if (packetsDelta === 0 && this.player.state.status !== AudioPlayerStatus.Paused) {
+        logger.error(
+          'AudioDiag',
+          `NO AUDIO PACKETS TRANSMITTED! ${summary}`
+        );
+      } else if (perms.warningText) {
+        logger.warn('AudioDiag', `${summary} | warning=${perms.warningText}`);
+      } else {
+        logger.info('AudioDiag', summary);
+      }
+    }, PACKET_DIAG_DELAY_MS);
+    this.diagTimer.unref?.();
   }
 
   clearIdleTimer() {
@@ -183,9 +394,10 @@ class GuildQueue {
   }
 
   isPlaying() {
-    return Boolean(this.currentTrack) && (
-      this.player.state.status === AudioPlayerStatus.Playing ||
-      this.player.state.status === AudioPlayerStatus.Buffering
+    return (
+      Boolean(this.currentTrack) &&
+      (this.player.state.status === AudioPlayerStatus.Playing ||
+        this.player.state.status === AudioPlayerStatus.Buffering)
     );
   }
 
@@ -245,17 +457,28 @@ class GuildQueue {
     const skipped = this.currentTrack;
     this.stopping = false;
     this.skipping = true;
+    this.#clearDiagTimer();
     this.#killFfmpeg();
     this.player.stop(true);
     return skipped;
   }
 
   async connect(voiceChannel) {
+    this.guild = voiceChannel.guild;
+
     if (
       this.connection &&
       this.voiceChannelId === voiceChannel.id &&
       this.connection.state.status !== VoiceConnectionStatus.Destroyed
     ) {
+      if (this.connection.state.status !== VoiceConnectionStatus.Ready) {
+        logger.info(
+          'Voice',
+          `[${this.guildId}] Waiting for existing connection (${this.connection.state.status}) to reach Ready...`
+        );
+        await entersState(this.connection, VoiceConnectionStatus.Ready, 15_000);
+      }
+      this.#ensureSubscribed();
       return this.connection;
     }
 
@@ -263,15 +486,43 @@ class GuildQueue {
       this.connection.destroy();
     }
 
+    logger.info(
+      'Voice',
+      `[${this.guildId}] Joining voice channel ${voiceChannel.id} (${voiceChannel.name})...`
+    );
+
     const connection = joinVoiceChannel({
       channelId: voiceChannel.id,
       guildId: voiceChannel.guild.id,
       adapterCreator: voiceChannel.guild.voiceAdapterCreator,
       selfDeaf: true,
+      selfMute: false,
+      debug: true,
     });
 
     this.connection = connection;
     this.voiceChannelId = voiceChannel.id;
+
+    connection.on('debug', (message) => {
+      logger.debug('VoiceDebug', `[${this.guildId}] ${message}`);
+    });
+
+    connection.on('error', (error) => {
+      logger.error('Voice', `[${this.guildId}] VoiceConnection error.`, error);
+    });
+
+    connection.on('stateChange', (oldState, newState) => {
+      logger.info(
+        'Voice',
+        `[${this.guildId}] Connection state: ${oldState.status} -> ${newState.status}`
+      );
+      if (
+        newState.status === VoiceConnectionStatus.Ready &&
+        this.connection === connection
+      ) {
+        this.#ensureSubscribed();
+      }
+    });
 
     connection.on(VoiceConnectionStatus.Disconnected, async () => {
       try {
@@ -281,6 +532,10 @@ class GuildQueue {
         ]);
       } catch {
         if (this.connection === connection) {
+          logger.warn(
+            'Voice',
+            `[${this.guildId}] Could not recover disconnected voice connection; cleaning up.`
+          );
           musicManager.destroy(this.guildId);
         }
       }
@@ -290,28 +545,70 @@ class GuildQueue {
       if (this.connection === connection) {
         this.connection = null;
         this.voiceChannelId = null;
+        this.subscription = null;
       }
     });
 
-    await entersState(connection, VoiceConnectionStatus.Ready, 15000);
-    connection.subscribe(this.player);
+    await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
+    this.#ensureSubscribed();
+
+    const perms = inspectVoicePermissions(voiceChannel.guild, voiceChannel.id);
+    const net = getNetworkSnapshot(connection);
+    logger.info(
+      'Voice',
+      `[${this.guildId}] VoiceConnection Ready (enc=${net.encryptionMode}, dave=v${net.daveProtocol}, selfMute=${perms.selfMute}, serverMute=${perms.serverMute}, suppress=${perms.suppress}, speakPerm=${perms.speakPerm}).`
+    );
+
+    if (perms.warningText) {
+      logger.warn('Voice', `[${this.guildId}] ${perms.warningText}`);
+    }
+
     return connection;
   }
 
   async playTrack(track) {
+    if (!this.connection || this.connection.state.status !== VoiceConnectionStatus.Ready) {
+      if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+        await entersState(this.connection, VoiceConnectionStatus.Ready, 10_000).catch(() => {
+          throw new Error('Voice connection is not Ready. Disconnect and try /play again.');
+        });
+      } else {
+        throw new Error('Bot is not connected to a voice channel.');
+      }
+    }
+
+    this.#ensureSubscribed();
+    if (this.player.playable.length === 0) {
+      throw new Error('Audio player could not subscribe to the Ready voice connection.');
+    }
+
     const streamUrl = await resolveStreamUrl(track);
     if (!streamUrl) {
       throw new Error(`Could not resolve a playable audio stream for "${track.title}".`);
     }
 
+    let streamHost = 'unknown';
+    try {
+      streamHost = new URL(streamUrl).hostname;
+    } catch {
+      // Keep fallback label
+    }
+
     const ffmpegPath = getFfmpegBinary();
-    if (!ffmpegPath) {
+    if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
       throw new Error('FFmpeg binary is missing. Run "npm run voice:check" to inspect dependencies.');
     }
 
+    logger.info(
+      'Player',
+      `[${this.guildId}] Starting stream: "${track.title}" (${track.provider}, host=${streamHost}, vol=${this.volume}%, ffmpeg=${ffmpegPath})`
+    );
+
+    this.#clearDiagTimer();
     this.#killFfmpeg();
 
     const ffmpegArgs = [
+      '-nostdin',
       '-reconnect',
       '1',
       '-reconnect_streamed',
@@ -323,7 +620,7 @@ class GuildQueue {
       '-analyzeduration',
       '0',
       '-loglevel',
-      'error',
+      'warning',
       '-vn',
       '-f',
       's16le',
@@ -339,9 +636,12 @@ class GuildQueue {
     });
 
     let stderrBuffer = '';
+    let pcmBytesTotal = 0;
+
     ffmpegProc.stderr.on('data', (chunk) => {
-      if (stderrBuffer.length < 1000) {
-        stderrBuffer += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      if (stderrBuffer.length < 1500) {
+        stderrBuffer += text;
       }
     });
 
@@ -350,39 +650,143 @@ class GuildQueue {
     });
 
     ffmpegProc.on('error', (error) => {
-      logger.error('FFmpeg', `Failed to spawn FFmpeg for "${track.title}".`, error);
+      logger.error('FFmpeg', `[${this.guildId}] Failed to spawn FFmpeg for "${track.title}".`, error);
     });
 
     ffmpegProc.on('close', (code) => {
       if (code && code !== 0 && !ffmpegProc.killed && this.ffmpegProcess === ffmpegProc) {
-        logger.warn('FFmpeg', `FFmpeg exited with code ${code} for "${track.title}": ${stderrBuffer.trim()}`);
+        logger.warn(
+          'FFmpeg',
+          `[${this.guildId}] FFmpeg exited with code ${code} for "${track.title}": ${stderrBuffer.trim() || 'no stderr'}`
+        );
       }
     });
 
     this.ffmpegProcess = ffmpegProc;
+    this.startingTrack = true;
 
-    const resource = createAudioResource(ffmpegProc.stdout, {
-      inputType: StreamType.Raw,
-      inlineVolume: true,
-      metadata: track,
-    });
-    resource.volume?.setVolumeLogarithmic(this.volume / 100);
+    try {
+      // 1. Confirm FFmpeg actually decodes real PCM bytes before claiming NOW PLAYING
+      const firstChunk = await waitForFirstPcmChunk(
+        ffmpegProc,
+        FIRST_PCM_TIMEOUT_MS,
+        () => stderrBuffer
+      );
 
-    this.currentTrack = track;
-    this.currentResource = resource;
-    this.playbackStartedAt = Date.now();
-    this.pausedAt = null;
-    this.totalPausedMs = 0;
-    this.stopping = false;
-    this.skipping = false;
-    this.clearIdleTimer();
-    this.#recordRecent(track);
+      // Preserve the first decoded chunk seamlessly via PassThrough (without premature flowing mode)
+      const pcmStream = new PassThrough();
+      pcmStream.on('error', () => {
+        // Expected on skip/stop teardown
+      });
+      this.currentStream = pcmStream;
 
-    this.player.play(resource);
-    logger.info('Player', `[${this.guildId}] Now playing: ${track.title} — ${track.artist} (${track.provider})`);
+      pcmBytesTotal = firstChunk.length;
+      pcmStream.write(firstChunk);
+      ffmpegProc.stdout.pipe(pcmStream);
+      ffmpegProc.stdout.on('data', (chunk) => {
+        pcmBytesTotal += chunk.length;
+      });
 
-    if (typeof this.onTrackStart === 'function') {
-      void this.onTrackStart(this, track);
+      const resource = createAudioResource(pcmStream, {
+        inputType: StreamType.Raw,
+        inlineVolume: true,
+        metadata: track,
+      });
+      resource.volume?.setVolumeLogarithmic(this.volume / 100);
+
+      const initialPackets = getNetworkSnapshot(this.connection).packetsPlayed;
+      const perms = inspectVoicePermissions(this.guild, this.voiceChannelId);
+      track._voiceWarning = perms.warningText;
+
+      this.currentTrack = track;
+      this.currentResource = resource;
+      this.playbackStartedAt = Date.now();
+      this.pausedAt = null;
+      this.totalPausedMs = 0;
+      this.stopping = false;
+      this.skipping = false;
+      this.clearIdleTimer();
+      this.#recordRecent(track);
+
+      this.player.play(resource);
+
+      // 2. Wait for AudioPlayer to genuinely enter Playing state (not stuck in Buffering/Idle/AutoPaused)
+      await new Promise((resolve, reject) => {
+        let done = false;
+        const finish = (err) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          this.player.removeListener('stateChange', onState);
+          this.player.removeListener('error', onErr);
+          if (err) reject(err);
+          else resolve();
+        };
+        const onState = (_oldState, newState) => {
+          if (newState.status === AudioPlayerStatus.Playing) {
+            finish();
+          } else if (newState.status === AudioPlayerStatus.AutoPaused) {
+            finish(new Error('Audio player entered AutoPaused because the voice connection was not Ready.'));
+          } else if (newState.status === AudioPlayerStatus.Idle) {
+            const detail = stderrBuffer.trim();
+            finish(
+              new Error(
+                detail
+                  ? `Audio player returned to Idle before playback started: ${detail.slice(0, 220)}`
+                  : 'Audio player returned to Idle before playback started.'
+              )
+            );
+          }
+        };
+        const onErr = (err) => finish(err);
+        const timer = setTimeout(() => {
+          finish(
+            new Error(
+              `Audio player stayed in "${this.player.state.status}" state and did not begin playing within ${Math.round(PLAYING_STATE_TIMEOUT_MS / 1000)}s.`
+            )
+          );
+        }, PLAYING_STATE_TIMEOUT_MS);
+
+        if (this.player.state.status === AudioPlayerStatus.Playing) {
+          finish();
+          return;
+        }
+        this.player.on('stateChange', onState);
+        this.player.once('error', onErr);
+      });
+
+      this.startingTrack = false;
+
+      if (this.volume === 0) {
+        logger.warn('Player', `[${this.guildId}] Volume is currently 0% — audio will be silent until raised with /volume.`);
+      }
+
+      logger.info(
+        'Player',
+        `[${this.guildId}] Playback started: "${track.title}" — ${track.artist} (${track.provider}, firstPcm=${firstChunk.length}B, vol=${this.volume}%)`
+      );
+
+      this.#schedulePacketDiagnostics(track, initialPackets, () => pcmBytesTotal);
+
+      if (typeof this.onTrackStart === 'function') {
+        void this.onTrackStart(this, track);
+      }
+    } catch (error) {
+      this.startingTrack = false;
+      this.currentTrack = null;
+      this.currentResource = null;
+      this.playbackStartedAt = null;
+      this.#clearDiagTimer();
+      this.#killFfmpeg();
+      if (this.player.state.status !== AudioPlayerStatus.Idle) {
+        this.stopping = true;
+        this.player.stop(true);
+      }
+      logger.error(
+        'Player',
+        `[${this.guildId}] Failed to start playback for "${track.title}": ${error.message}`
+      );
+      throw error;
     }
   }
 
@@ -456,6 +860,7 @@ class GuildQueue {
   stopAndClear() {
     this.stopping = true;
     this.skipping = false;
+    this.startingTrack = false;
     this.tracks = [];
     this.currentTrack = null;
     this.currentResource = null;
@@ -464,6 +869,7 @@ class GuildQueue {
     this.totalPausedMs = 0;
     this.clearIdleTimer();
     this.clearEmptyTimer();
+    this.#clearDiagTimer();
     this.#killFfmpeg();
     this.player.stop(true);
     if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
@@ -471,6 +877,7 @@ class GuildQueue {
     }
     this.connection = null;
     this.voiceChannelId = null;
+    this.subscription = null;
   }
 }
 
@@ -490,6 +897,7 @@ class MusicManager {
       this.queues.set(guildId, queue);
     } else if (textChannel) {
       queue.textChannel = textChannel;
+      queue.guild = textChannel.guild ?? queue.guild;
     }
     return queue;
   }

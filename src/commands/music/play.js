@@ -62,7 +62,9 @@ export default {
     } catch (error) {
       const connEmbed = createVol07Embed({ tone: 'plum', includeThumbnail: false })
         .setTitle('Voice Connection Failed')
-        .setDescription(`Could not connect to <#${voiceChannel.id}>. Check Connect/Speak permissions and try again.`);
+        .setDescription(
+          `Could not connect to <#${voiceChannel.id}>: ${truncate(error.message || 'Check Connect/Speak permissions.', 220)}`
+        );
       await interaction.editReply({ embeds: [connEmbed] });
       return;
     }
@@ -74,7 +76,7 @@ export default {
       } catch (error) {
         const playErrEmbed = createVol07Embed({ tone: 'plum', includeThumbnail: false })
           .setTitle('Playback Failed')
-          .setDescription(error.message || 'Could not start audio stream.');
+          .setDescription(truncate(error.message || 'Could not start audio stream.', 350));
         await interaction.editReply({ embeds: [playErrEmbed] });
         return;
       }
