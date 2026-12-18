@@ -11,6 +11,7 @@
     "start": "node index.js",
     "dev": "node index.js --with-health-server --port=3000",
     "build": "node -e \"console.log('VOL-07 requires no build step.')\"",
+    "register": "node src/deploy/registerCommands.js",
     "deploy:commands": "node src/deploy/registerCommands.js",
     "voice:check": "node src/utils/voiceCheck.js --report"
   },
