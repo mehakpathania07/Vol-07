@@ -11,7 +11,7 @@ const ALLOWED_AUDIO_EXTENSIONS = new Set([
   '.webm',
 ]);
 
-function isPrivateOrLocalHostname(hostname) {
+export function isPrivateOrLocalHostname(hostname) {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (
     lower === 'localhost' ||

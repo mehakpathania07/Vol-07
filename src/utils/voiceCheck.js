@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,33 +11,79 @@ let cachedStatus = {
   checked: false,
   ready: false,
   ffmpegPath: null,
+  ffmpegVersion: null,
   ffmpegExists: false,
   encryptionReady: false,
   opusBackend: 'unknown',
 };
 
+function probeFfmpegBinary(binaryPath) {
+  try {
+    const out = execFileSync(binaryPath, ['-version'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const firstLine = out.split(/\r?\n/)[0]?.trim() || 'unknown';
+    return { ok: true, version: firstLine };
+  } catch {
+    return { ok: false, version: null };
+  }
+}
+
+/**
+ * Returns deduplicated, runnable FFmpeg binary candidates in preferred order:
+ * 1. Explicit `FFMPEG_PATH` env var (if user-configured)
+ * 2. System `ffmpeg` on PATH (dynamically linked against container glibc — avoids static SIGSEGV)
+ * 3. Bundled `ffmpeg-static` binary
+ *
+ * @returns {string[]}
+ */
+export function resolveFfmpegCandidates() {
+  const candidates = [];
+  const seen = new Set();
+
+  const addCandidate = (bin, mustExist = true) => {
+    if (!bin || seen.has(bin)) return;
+    if (mustExist && bin !== 'ffmpeg' && !fs.existsSync(bin)) return;
+    seen.add(bin);
+    candidates.push(bin);
+  };
+
+  if (process.env.FFMPEG_PATH) {
+    addCandidate(process.env.FFMPEG_PATH, true);
+  }
+  addCandidate('ffmpeg', false);
+  if (ffmpegStatic) {
+    addCandidate(ffmpegStatic, true);
+  }
+
+  return candidates.filter((bin) => probeFfmpegBinary(bin).ok);
+}
+
 /**
  * Configures and verifies all @discordjs/voice runtime dependencies:
- * - Resolves FFmpeg binary path via ffmpeg-static (unless FFMPEG_PATH is already set)
+ * - Resolves runnable FFmpeg binary (explicit FFMPEG_PATH -> system ffmpeg -> ffmpeg-static)
  * - Initializes libsodium-wrappers for voice packet encryption
  * - Verifies Opus codec availability
  *
- * Note: This verifies installed dependencies only — music playback is not yet implemented.
- *
  * @param {{ force?: boolean }} [options]
- * @returns {Promise<{ checked: boolean, ready: boolean, ffmpegPath: string | null, ffmpegExists: boolean, encryptionReady: boolean, opusBackend: string }>}
+ * @returns {Promise<{ checked: boolean, ready: boolean, ffmpegPath: string | null, ffmpegVersion: string | null, ffmpegExists: boolean, encryptionReady: boolean, opusBackend: string }>}
  */
 export async function verifyVoiceDependencies({ force = false } = {}) {
   if (cachedStatus.checked && cachedStatus.ready && !force) {
     return cachedStatus;
   }
 
-  if (!process.env.FFMPEG_PATH && ffmpegStatic) {
-    process.env.FFMPEG_PATH = ffmpegStatic;
+  const candidates = resolveFfmpegCandidates();
+  const selectedFfmpeg = candidates[0] ?? null;
+  const ffmpegProbe = selectedFfmpeg ? probeFfmpegBinary(selectedFfmpeg) : { ok: false, version: null };
+
+  if (selectedFfmpeg && !process.env.FFMPEG_PATH) {
+    process.env.FFMPEG_PATH = selectedFfmpeg;
   }
 
-  const ffmpegPath = process.env.FFMPEG_PATH ?? null;
-  const ffmpegExists = Boolean(ffmpegPath && fs.existsSync(ffmpegPath));
+  const ffmpegExists = ffmpegProbe.ok;
 
   let encryptionReady = false;
   try {
@@ -64,7 +111,8 @@ export async function verifyVoiceDependencies({ force = false } = {}) {
   cachedStatus = {
     checked: true,
     ready,
-    ffmpegPath,
+    ffmpegPath: selectedFfmpeg,
+    ffmpegVersion: ffmpegProbe.version,
     ffmpegExists,
     encryptionReady,
     opusBackend,
@@ -73,7 +121,7 @@ export async function verifyVoiceDependencies({ force = false } = {}) {
   if (ready) {
     logger.info(
       'Voice',
-      `Voice dependencies ready (encryption: libsodium, codec: ${opusBackend}, ffmpeg: verified).`
+      `Voice dependencies ready (encryption: libsodium, codec: ${opusBackend}, ffmpeg: ${selectedFfmpeg}).`
     );
   } else {
     logger.warn('Voice', 'One or more voice dependencies are missing or unavailable.', {
@@ -102,7 +150,8 @@ const isDirectRun =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isDirectRun) {
-  await verifyVoiceDependencies({ force: true });
+  const status = await verifyVoiceDependencies({ force: true });
   console.log('\n--- VOL-07 Voice Dependency Report ---');
+  console.log(`Selected FFmpeg: ${status.ffmpegPath ?? 'none'} (${status.ffmpegVersion ?? 'unavailable'})`);
   console.log(generateDependencyReport());
 }

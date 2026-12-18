@@ -1,5 +1,4 @@
 import { spawn } from 'node:child_process';
-import fs from 'node:fs';
 import { PassThrough } from 'node:stream';
 import {
   AudioPlayerStatus,
@@ -12,10 +11,10 @@ import {
   joinVoiceChannel,
 } from '@discordjs/voice';
 import { PermissionFlagsBits } from 'discord.js';
-import ffmpegStatic from 'ffmpeg-static';
 import { getGuildSettings, saveGuildSettings } from '../database/db.js';
-import { findAutoplayTrack, resolveStreamUrl } from '../providers/music/musicProvider.js';
+import { findAutoplayTrack, openAudioStream } from '../providers/music/musicProvider.js';
 import { logger } from '../utils/logger.js';
+import { resolveFfmpegCandidates } from '../utils/voiceCheck.js';
 
 const IDLE_DISCONNECT_MS = 3 * 60 * 1000;
 const EMPTY_CHANNEL_DISCONNECT_MS = 30 * 1000;
@@ -23,10 +22,7 @@ const MAX_RECENT_HISTORY = 25;
 const FIRST_PCM_TIMEOUT_MS = 12_000;
 const PLAYING_STATE_TIMEOUT_MS = 10_000;
 const PACKET_DIAG_DELAY_MS = 1_500;
-
-function getFfmpegBinary() {
-  return process.env.FFMPEG_PATH || ffmpegStatic;
-}
+const CRASH_SIGNALS = new Set(['SIGSEGV', 'SIGILL', 'SIGABRT', 'SIGBUS']);
 
 function getNetworkSnapshot(connection) {
   const netState = connection?.state?.networking?.state;
@@ -107,13 +103,14 @@ function waitForFirstPcmChunk(ffmpegProc, timeoutMs, getStderr) {
 
     const onClose = (code, signal) => {
       const detail = getStderr().trim();
-      fail(
-        new Error(
-          detail
-            ? `FFmpeg exited before producing audio (code ${code ?? signal}): ${detail.slice(0, 240)}`
-            : `Audio stream ended before producing PCM data (FFmpeg code ${code ?? signal}).`
-        )
+      const err = new Error(
+        detail
+          ? `FFmpeg exited before producing audio (code ${code ?? signal}): ${detail.slice(0, 240)}`
+          : `Audio stream ended before producing PCM data (FFmpeg code ${code ?? signal}).`
       );
+      err.exitCode = code;
+      err.exitSignal = signal;
+      fail(err);
     };
 
     const timer = setTimeout(() => {
@@ -154,6 +151,8 @@ class GuildQueue {
     this.currentTrack = null;
     this.currentResource = null;
     this.currentStream = null;
+    this.sourceStream = null;
+    this.sourceAbortController = null;
     this.ffmpegProcess = null;
     this.recentTrackKeys = [];
 
@@ -260,6 +259,30 @@ class GuildQueue {
   }
 
   #killFfmpeg() {
+    if (this.sourceAbortController) {
+      const controller = this.sourceAbortController;
+      this.sourceAbortController = null;
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }
+
+    if (this.sourceStream) {
+      const src = this.sourceStream;
+      this.sourceStream = null;
+      try {
+        src.removeAllListeners('error');
+        src.unpipe();
+        if (!src.destroyed) {
+          src.destroy();
+        }
+      } catch {
+        // Ignore source stream teardown errors
+      }
+    }
+
     if (this.currentStream) {
       const stream = this.currentStream;
       this.currentStream = null;
@@ -277,6 +300,8 @@ class GuildQueue {
       const proc = this.ffmpegProcess;
       this.ffmpegProcess = null;
       try {
+        proc.stdin?.removeAllListeners('error');
+        proc.stdin?.destroy();
         proc.stdout?.removeAllListeners('data');
         proc.stdout?.removeAllListeners('error');
         proc.stderr?.removeAllListeners('data');
@@ -582,97 +607,155 @@ class GuildQueue {
       throw new Error('Audio player could not subscribe to the Ready voice connection.');
     }
 
-    const streamUrl = await resolveStreamUrl(track);
-    if (!streamUrl) {
-      throw new Error(`Could not resolve a playable audio stream for "${track.title}".`);
+    const ffmpegCandidates = resolveFfmpegCandidates();
+    if (ffmpegCandidates.length === 0) {
+      throw new Error('No runnable FFmpeg binary found. Run "npm run voice:check" to inspect dependencies.');
     }
-
-    let streamHost = 'unknown';
-    try {
-      streamHost = new URL(streamUrl).hostname;
-    } catch {
-      // Keep fallback label
-    }
-
-    const ffmpegPath = getFfmpegBinary();
-    if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
-      throw new Error('FFmpeg binary is missing. Run "npm run voice:check" to inspect dependencies.');
-    }
-
-    logger.info(
-      'Player',
-      `[${this.guildId}] Starting stream: "${track.title}" (${track.provider}, host=${streamHost}, vol=${this.volume}%, ffmpeg=${ffmpegPath})`
-    );
 
     this.#clearDiagTimer();
     this.#killFfmpeg();
-
-    const ffmpegArgs = [
-      '-nostdin',
-      '-reconnect',
-      '1',
-      '-reconnect_streamed',
-      '1',
-      '-reconnect_delay_max',
-      '5',
-      '-i',
-      streamUrl,
-      '-analyzeduration',
-      '0',
-      '-loglevel',
-      'warning',
-      '-vn',
-      '-f',
-      's16le',
-      '-ar',
-      '48000',
-      '-ac',
-      '2',
-      'pipe:1',
-    ];
-
-    const ffmpegProc = spawn(ffmpegPath, ffmpegArgs, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    let stderrBuffer = '';
-    let pcmBytesTotal = 0;
-
-    ffmpegProc.stderr.on('data', (chunk) => {
-      const text = chunk.toString('utf8');
-      if (stderrBuffer.length < 1500) {
-        stderrBuffer += text;
-      }
-    });
-
-    ffmpegProc.stdout.on('error', () => {
-      // Expected on skip/stop pipe close
-    });
-
-    ffmpegProc.on('error', (error) => {
-      logger.error('FFmpeg', `[${this.guildId}] Failed to spawn FFmpeg for "${track.title}".`, error);
-    });
-
-    ffmpegProc.on('close', (code) => {
-      if (code && code !== 0 && !ffmpegProc.killed && this.ffmpegProcess === ffmpegProc) {
-        logger.warn(
-          'FFmpeg',
-          `[${this.guildId}] FFmpeg exited with code ${code} for "${track.title}": ${stderrBuffer.trim() || 'no stderr'}`
-        );
-      }
-    });
-
-    this.ffmpegProcess = ffmpegProc;
     this.startingTrack = true;
 
-    try {
-      // 1. Confirm FFmpeg actually decodes real PCM bytes before claiming NOW PLAYING
-      const firstChunk = await waitForFirstPcmChunk(
-        ffmpegProc,
-        FIRST_PCM_TIMEOUT_MS,
-        () => stderrBuffer
+    let lastError = null;
+    let selectedFfmpeg = null;
+    let ffmpegProc = null;
+    let stderrBuffer = '';
+    let pcmBytesTotal = 0;
+    let firstChunk = null;
+
+    // Try each runnable FFmpeg candidate; if one hits a crash signal (e.g. SIGSEGV on static glibc),
+    // automatically retry with the next available binary.
+    for (let i = 0; i < ffmpegCandidates.length; i += 1) {
+      const candidate = ffmpegCandidates[i];
+      selectedFfmpeg = candidate;
+      stderrBuffer = '';
+      pcmBytesTotal = 0;
+
+      const abortController = new AbortController();
+      this.sourceAbortController = abortController;
+
+      let opened;
+      try {
+        opened = await openAudioStream(track, { signal: abortController.signal });
+      } catch (error) {
+        this.#killFfmpeg();
+        this.startingTrack = false;
+        throw error;
+      }
+
+      logger.info(
+        'Player',
+        `[${this.guildId}] Starting stream: "${track.title}" (${track.provider}, host=${opened.host}, status=${opened.status}, type=${opened.contentType}, vol=${this.volume}%, ffmpeg=${candidate})`
       );
 
+      // Decode strictly from stdin (pipe:0) so FFmpeg never performs HTTPS/TLS/DNS calls
+      const ffmpegArgs = [
+        '-hide_banner',
+        '-loglevel',
+        'warning',
+        '-i',
+        'pipe:0',
+        '-vn',
+        '-f',
+        's16le',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        'pipe:1',
+      ];
+
+      ffmpegProc = spawn(candidate, ffmpegArgs, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      this.sourceStream = opened.stream;
+      this.ffmpegProcess = ffmpegProc;
+
+      opened.stream.on('error', (error) => {
+        if (!abortController.signal.aborted && this.sourceStream === opened.stream) {
+          logger.warn(
+            'Stream',
+            `[${this.guildId}] Audio input stream error for "${track.title}": ${error.message}`
+          );
+          if (ffmpegProc && !ffmpegProc.stdin.destroyed) {
+            ffmpegProc.stdin.destroy(error);
+          }
+        }
+      });
+
+      ffmpegProc.stdin.on('error', () => {
+        // Expected when FFmpeg exits or is killed on skip/stop (EPIPE)
+      });
+
+      ffmpegProc.stderr.on('data', (chunk) => {
+        const text = chunk.toString('utf8');
+        if (stderrBuffer.length < 1500) {
+          stderrBuffer += text;
+        }
+      });
+
+      ffmpegProc.stdout.on('error', () => {
+        // Expected on skip/stop pipe close
+      });
+
+      ffmpegProc.on('error', (error) => {
+        logger.error('FFmpeg', `[${this.guildId}] Failed to spawn FFmpeg (${candidate}) for "${track.title}".`, error);
+      });
+
+      ffmpegProc.on('close', (code, signal) => {
+        if ((code && code !== 0 || signal) && !ffmpegProc.killed && this.ffmpegProcess === ffmpegProc) {
+          logger.warn(
+            'FFmpeg',
+            `[${this.guildId}] FFmpeg (${candidate}) exited (${code ?? signal}) for "${track.title}": ${stderrBuffer.trim() || 'no stderr'}`
+          );
+        }
+      });
+
+      // Pipe Node.js HTTP response body directly into FFmpeg stdin
+      opened.stream.pipe(ffmpegProc.stdin);
+
+      try {
+        // 1. Confirm FFmpeg actually decodes real PCM bytes before claiming NOW PLAYING
+        firstChunk = await waitForFirstPcmChunk(
+          ffmpegProc,
+          FIRST_PCM_TIMEOUT_MS,
+          () => stderrBuffer
+        );
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error;
+        this.#killFfmpeg();
+        const crashed = CRASH_SIGNALS.has(error.exitSignal);
+        const hasFallback = i + 1 < ffmpegCandidates.length;
+        if (crashed && hasFallback) {
+          logger.warn(
+            'FFmpeg',
+            `[${this.guildId}] Candidate "${candidate}" crashed with ${error.exitSignal}; retrying with "${ffmpegCandidates[i + 1]}".`
+          );
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (!firstChunk || !ffmpegProc) {
+      this.startingTrack = false;
+      this.currentTrack = null;
+      this.currentResource = null;
+      this.playbackStartedAt = null;
+      this.#clearDiagTimer();
+      this.#killFfmpeg();
+      const err = lastError ?? new Error('FFmpeg did not produce audio output.');
+      logger.error(
+        'Player',
+        `[${this.guildId}] Failed to start playback for "${track.title}" (ffmpeg=${selectedFfmpeg}): ${err.message}`
+      );
+      throw err;
+    }
+
+    try {
       // Preserve the first decoded chunk seamlessly via PassThrough (without premature flowing mode)
       const pcmStream = new PassThrough();
       pcmStream.on('error', () => {
