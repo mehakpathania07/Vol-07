@@ -21,7 +21,16 @@ function normalizeAudiusTrack(raw) {
     id: String(raw.id),
     title: String(raw.title).trim(),
     artist: String(raw.user?.name ?? 'Unknown Artist').trim(),
+    handle: raw.user?.handle ? String(raw.user.handle).trim() : null,
+    isVerified: Boolean(raw.user?.is_verified),
+    album: raw.album_backlink?.playlist_name
+      ? String(raw.album_backlink.playlist_name).trim()
+      : null,
+    releaseDate: raw.release_date ? String(raw.release_date).slice(0, 10) : null,
     duration: Number(raw.duration) || 0,
+    playCount: Number(raw.play_count) || 0,
+    isRemix: Boolean(raw.remix_of?.tracks?.length),
+    isCover: Boolean(raw.cover_original_song_title || raw.cover_original_artist),
     artworkUrl: artwork,
     permalink,
     genre: raw.genre ? String(raw.genre).trim() : null,
@@ -33,13 +42,13 @@ function normalizeAudiusTrack(raw) {
  * Searches official Audius public API for legally streamable full tracks.
  *
  * @param {string} query
- * @param {number} [limit=5]
+ * @param {number} [limit=15]
  * @returns {Promise<Array<object>>}
  */
-export async function searchAudiusTracks(query, limit = 5) {
+export async function searchAudiusTracks(query, limit = 15) {
   const url = new URL(`${AUDIUS_API_BASE}/tracks/search`);
   url.searchParams.set('query', query);
-  url.searchParams.set('limit', String(Math.min(Math.max(limit, 1), 15)));
+  url.searchParams.set('limit', String(Math.min(Math.max(limit, 1), 25)));
   url.searchParams.set('app_name', env.AUDIUS_APP_NAME);
 
   const response = await fetch(url, {

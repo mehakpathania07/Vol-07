@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
 import { logger } from '../../utils/logger.js';
+import { matchAndRankTracks, parseTrackQuery } from '../../services/trackMatcher.js';
 import {
   getAudiusTrending,
   resolveAudiusStreamUrl,
@@ -14,45 +15,106 @@ import {
 
 const MAX_REDIRECTS = 5;
 
+function dedupeTracks(tracks) {
+  const seen = new Set();
+  const out = [];
+  for (const track of tracks) {
+    const key = `${track.provider}:${track.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(track);
+  }
+  return out;
+}
+
 /**
- * Provider-independent music resolution facade.
- * Legally sourced order:
- * 1. Direct public audio URLs (.mp3, .ogg, .wav, .flac, .m4a, .aac, .opus)
- * 2. Official Audius Public API (free, full tracks, no API key required)
- * 3. Optional Official Jamendo v3 API (Creative Commons tracks when JAMENDO_CLIENT_ID is set)
+ * Searches all enabled legitimate music providers and applies strict title + artist
+ * matching, variant filtering (remixes/covers/live/instrumental/unofficial uploads),
+ * and metadata-aware ranking.
+ *
+ * @param {string} query
+ * @param {{ artist?: string | null, allowVariants?: boolean, maxResults?: number }} [options]
  */
-export async function searchTracks(query, limit = 8) {
+export async function searchAndMatchTracks(
+  query,
+  { artist = null, allowVariants = false, maxResults = 8 } = {}
+) {
   const directTrack = tryParseDirectAudioUrl(query);
   if (directTrack) {
-    return [directTrack];
+    return {
+      directTrack,
+      providersSearched: ['Direct Audio'],
+      parsed: parseTrackQuery(query, artist),
+      exact: [directTrack],
+      candidates: [],
+      matches: [directTrack],
+      variants: [],
+      filteredReasons: {},
+      filteredTotal: 0,
+      totalScanned: 1,
+    };
   }
 
-  const results = [];
+  const parsed = parseTrackQuery(query, artist);
+  const providersSearched = [];
+  const tasks = [];
   const errors = [];
 
-  try {
-    const audiusResults = await searchAudiusTracks(query, limit);
-    results.push(...audiusResults);
-  } catch (error) {
-    errors.push(error);
-    logger.warn('MusicProvider', 'Audius search failed.', error);
-  }
-
-  if (results.length < limit && isJamendoEnabled()) {
-    try {
-      const jamendoResults = await searchJamendoTracks(query, limit - results.length);
-      results.push(...jamendoResults);
-    } catch (error) {
+  // Query Audius (always enabled, no API key required)
+  providersSearched.push('Audius');
+  tasks.push(
+    searchAudiusTracks(parsed.providerQuery, 20).catch((error) => {
       errors.push(error);
-      logger.warn('MusicProvider', 'Jamendo search failed.', error);
-    }
+      logger.warn('MusicProvider', 'Audius search failed.', error);
+      return [];
+    })
+  );
+
+  // Query Jamendo in parallel if configured (optional Creative Commons catalog)
+  if (isJamendoEnabled()) {
+    providersSearched.push('Jamendo');
+    tasks.push(
+      searchJamendoTracks(parsed.providerQuery, 15, {
+        artist: parsed.artist,
+        title: parsed.artist ? parsed.title : null,
+      }).catch((error) => {
+        errors.push(error);
+        logger.warn('MusicProvider', 'Jamendo search failed.', error);
+        return [];
+      })
+    );
   }
 
-  if (results.length === 0 && errors.length > 0) {
+  const batches = await Promise.all(tasks);
+  const merged = dedupeTracks(batches.flat());
+
+  if (merged.length === 0 && errors.length > 0 && errors.length === tasks.length) {
     throw new Error('Music search is temporarily unavailable. Please try again in a moment.');
   }
 
-  return results.slice(0, limit);
+  const ranked = matchAndRankTracks(query, merged, {
+    artist,
+    allowVariants,
+    maxResults,
+  });
+
+  return {
+    directTrack: null,
+    providersSearched,
+    ...ranked,
+  };
+}
+
+/**
+ * Provider-independent music resolution facade (kept compatible for callers expecting a flat array).
+ * Returns ranked matches only (never unranked unrelated remixes/covers).
+ */
+export async function searchTracks(query, limit = 8, options = {}) {
+  const result = await searchAndMatchTracks(query, {
+    ...options,
+    maxResults: limit,
+  });
+  return result.matches.slice(0, limit);
 }
 
 /**

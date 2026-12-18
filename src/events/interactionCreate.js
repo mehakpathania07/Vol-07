@@ -1,6 +1,13 @@
-import crypto from 'node:crypto';
 import { Events, MessageFlags } from 'discord.js';
 import { fetchLyrics } from '../providers/lyrics/lrclibProvider.js';
+import {
+  buildInstrumentalEmbed,
+  buildLyricsErrorEmbed,
+  buildLyricsNotFoundEmbed,
+  buildTrackSyncKey,
+  createLyricsSession,
+  renderLyricsSessionExcerpt,
+} from '../services/lyricsPresenter.js';
 import { musicManager } from '../services/musicManager.js';
 import {
   getLyricsSession,
@@ -8,12 +15,13 @@ import {
   saveLyricsSession,
 } from '../services/sessionCache.js';
 import { createVol07Embed } from '../utils/embedBuilder.js';
-import { formatDuration, formatSyncedLyrics, paginateLines, truncate } from '../utils/format.js';
+import { formatDuration, truncate } from '../utils/format.js';
 import {
   bindQueueNotifications,
   buildLyricsMessage,
   buildNowPlayingMessage,
   buildQueueMessage,
+  formatTrackSource,
 } from '../utils/nowPlayingUI.js';
 import { logger } from '../utils/logger.js';
 import { validateActiveQueueControl, validateJoinableVoiceChannel } from '../utils/voiceGuard.js';
@@ -33,19 +41,69 @@ async function handleButton(interaction) {
     return;
   }
 
-  // Lyrics pagination
+  // Lyrics mode toggle & live sync controls
   if (id.startsWith('vol07:lyrics:')) {
-    const [, , sessionId, pageStr] = id.split(':');
-    const session = getLyricsSession(sessionId);
-    if (!session) {
-      await interaction.reply({
-        content: 'This lyrics session expired. Run `/lyrics` again.',
-        flags: MessageFlags.Ephemeral,
-      });
+    const parts = id.split(':');
+    const subAction = parts[2];
+
+    if (subAction === 'mode') {
+      const sessionId = parts[3];
+      const targetMode = parts[4] === 'plain' ? 'plain' : 'synced';
+      const session = getLyricsSession(sessionId);
+      if (!session) {
+        await interaction.reply({
+          content: 'This lyrics session expired. Run `/lyrics` again.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      session.mode = targetMode;
+      session.fallbackNote = null;
+
+      let elapsedSec = null;
+      if (targetMode === 'synced' && session.guildId && session.trackKey) {
+        const activeQueue = musicManager.get(session.guildId);
+        if (activeQueue?.currentTrack && buildTrackSyncKey(activeQueue.currentTrack) === session.trackKey) {
+          elapsedSec = activeQueue.getElapsedSeconds();
+        }
+      }
+      session.excerpt = renderLyricsSessionExcerpt(session, elapsedSec);
+      saveLyricsSession(sessionId, session);
+      await interaction.update(buildLyricsMessage(session, sessionId));
       return;
     }
-    const pageIndex = Number.parseInt(pageStr, 10) || 0;
-    await interaction.update(buildLyricsMessage(session, sessionId, pageIndex));
+
+    if (subAction === 'sync') {
+      const sessionId = parts[3];
+      const session = getLyricsSession(sessionId);
+      if (!session) {
+        await interaction.reply({
+          content: 'This lyrics session expired. Run `/lyrics` again.',
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      let elapsedSec = null;
+      if (session.guildId && session.trackKey) {
+        const activeQueue = musicManager.get(session.guildId);
+        if (activeQueue?.currentTrack && buildTrackSyncKey(activeQueue.currentTrack) === session.trackKey) {
+          elapsedSec = activeQueue.getElapsedSeconds();
+        }
+      }
+
+      session.mode = session.hasSynced ? 'synced' : 'plain';
+      session.excerpt = renderLyricsSessionExcerpt(session, elapsedSec);
+      saveLyricsSession(sessionId, session);
+      await interaction.update(buildLyricsMessage(session, sessionId));
+      return;
+    }
+
+    await interaction.reply({
+      content: 'This older lyrics panel expired. Run `/lyrics` again.',
+      flags: MessageFlags.Ephemeral,
+    });
     return;
   }
 
@@ -66,35 +124,47 @@ async function handleButton(interaction) {
 
   if (action === 'lyrics') {
     const queue = interaction.inGuild() ? musicManager.get(interaction.guildId) : null;
-    if (!queue?.currentTrack) {
+    const track = queue?.currentTrack ?? null;
+    if (!track) {
       await interaction.reply({
         content: 'Nothing is currently playing.',
         flags: MessageFlags.Ephemeral,
       });
       return;
     }
+
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-    const result = await fetchLyrics(queue.currentTrack.title, queue.currentTrack.artist);
-    if (!result) {
-      await interaction.editReply({
-        content: `No lyrics found on LRCLIB for **${truncate(queue.currentTrack.title, 70)}**.`,
+
+    let result;
+    try {
+      result = await fetchLyrics(track.title, {
+        artist: track.artist,
+        album: track.album ?? null,
+        duration: track.duration ?? 0,
       });
+    } catch (error) {
+      logger.warn('Lyrics', `Now Playing lyrics lookup failed for "${track.title}" (${track.artist}): ${error.message}`);
+      await interaction.editReply({ embeds: [buildLyricsErrorEmbed(error)] });
       return;
     }
-    const lines = result.plainLyrics
-      ? result.plainLyrics.split(/\r?\n/)
-      : formatSyncedLyrics(result.syncedLyrics);
-    const sessionId = crypto.randomBytes(6).toString('hex');
-    const session = {
-      title: result.title,
-      artist: result.artist,
-      album: result.album,
-      source: result.source,
-      synced: !result.plainLyrics && Boolean(result.syncedLyrics),
-      pages: paginateLines(lines, 3200),
-    };
-    saveLyricsSession(sessionId, session);
-    await interaction.editReply(buildLyricsMessage(session, sessionId, 0));
+
+    if (!result) {
+      await interaction.editReply({ embeds: [buildLyricsNotFoundEmbed(track.title, track.artist)] });
+      return;
+    }
+
+    if (result.instrumental && !result.hasPlain && !result.hasSynced) {
+      await interaction.editReply({ embeds: [buildInstrumentalEmbed(result)] });
+      return;
+    }
+
+    const { sessionId, session } = createLyricsSession(result, {
+      preferSynced: null,
+      guildId: interaction.guildId,
+      trackKey: buildTrackSyncKey(track),
+      elapsedSec: queue.getElapsedSeconds(),
+    });
+    await interaction.editReply(buildLyricsMessage(session, sessionId));
     return;
   }
 
@@ -248,7 +318,13 @@ async function handleSelectMenu(interaction) {
   const embed = createVol07Embed({ tone: 'lime', includeThumbnail: false })
     .setTitle('Added to Queue')
     .setDescription(
-      `**${truncate(track.title, 70)}** — *${truncate(track.artist, 50)}* (\`${formatDuration(track.duration)}\`)\nPosition: \`#${queue.tracks.length}\``
+      `**${truncate(track.title, 70)}** — *${truncate(track.artist, 50)}*`
+    )
+    .addFields(
+      { name: 'Album', value: track.album ? truncate(track.album, 50) : '`Single / Unlisted`', inline: true },
+      { name: 'Position', value: `\`#${queue.tracks.length}\``, inline: true },
+      { name: 'Duration', value: `\`${formatDuration(track.duration)}\``, inline: true },
+      { name: 'Source', value: `\`${formatTrackSource(track)}\``, inline: true }
     );
   await interaction.editReply({ embeds: [embed], components: [], files: [] });
 }

@@ -1,27 +1,37 @@
-import crypto from 'node:crypto';
 import { MessageFlags, SlashCommandBuilder } from 'discord.js';
 import { fetchLyrics } from '../../providers/lyrics/lrclibProvider.js';
+import {
+  buildInstrumentalEmbed,
+  buildLyricsErrorEmbed,
+  buildLyricsNotFoundEmbed,
+  buildTrackSyncKey,
+  createLyricsSession,
+} from '../../services/lyricsPresenter.js';
 import { musicManager } from '../../services/musicManager.js';
-import { saveLyricsSession } from '../../services/sessionCache.js';
-import { createVol07Embed } from '../../utils/embedBuilder.js';
-import { formatSyncedLyrics, paginateLines, truncate } from '../../utils/format.js';
+import { logger } from '../../utils/logger.js';
 import { buildLyricsMessage } from '../../utils/nowPlayingUI.js';
 
 export default {
   category: 'lyrics',
   data: new SlashCommandBuilder()
     .setName('lyrics')
-    .setDescription('Fetch plain or time-synced lyrics via LRCLIB for a song or the current track.')
+    .setDescription('Fetch synced LRC or plain lyric excerpts via LRCLIB for a song or current track.')
     .addStringOption((option) =>
       option
         .setName('query')
-        .setDescription('Song title / artist (leave empty to use the currently playing track)')
+        .setDescription('Song title or "Artist - Title" (leave empty for currently playing track)')
+        .setRequired(false)
+    )
+    .addStringOption((option) =>
+      option
+        .setName('artist')
+        .setDescription('Exact artist name to match accurately')
         .setRequired(false)
     )
     .addBooleanOption((option) =>
       option
         .setName('synced')
-        .setDescription('Show timestamped LRC lyrics when available')
+        .setDescription('Prefer timestamped LRC lyrics when available (auto-enabled by default)')
         .setRequired(false)
     ),
 
@@ -29,17 +39,22 @@ export default {
    * @param {import('discord.js').ChatInputCommandInteraction} interaction
    */
   async execute(interaction) {
-    const queryInput = interaction.options.getString('query')?.trim();
-    const preferSynced = interaction.options.getBoolean('synced') ?? false;
+    const queryInput = interaction.options.getString('query')?.trim() || null;
+    const artistInput = interaction.options.getString('artist')?.trim() || null;
+    const syncedOption = interaction.options.getBoolean('synced'); // null = auto-prefer synced LRC
+
     const queue = interaction.inGuild() ? musicManager.get(interaction.guildId) : null;
     const currentTrack = queue?.currentTrack ?? null;
+    const usingCurrentTrack = !queryInput && Boolean(currentTrack);
 
-    const searchQuery = queryInput || currentTrack?.title;
-    const artistHint = queryInput ? null : currentTrack?.artist ?? null;
+    const searchQuery = queryInput || currentTrack?.title || null;
+    const artistHint = artistInput || (usingCurrentTrack ? currentTrack?.artist ?? null : null);
+    const albumHint = usingCurrentTrack ? currentTrack?.album ?? null : null;
+    const durationHint = usingCurrentTrack ? currentTrack?.duration ?? 0 : 0;
 
     if (!searchQuery) {
       await interaction.reply({
-        content: 'Provide a song name or play a track first to fetch lyrics.',
+        content: 'Provide a song title (and optional `artist`), or play a track first to look up lyrics.',
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -49,50 +64,35 @@ export default {
 
     let result;
     try {
-      result = await fetchLyrics(searchQuery, artistHint);
+      result = await fetchLyrics(searchQuery, {
+        artist: artistHint,
+        album: albumHint,
+        duration: durationHint,
+      });
     } catch (error) {
-      const errEmbed = createVol07Embed({ tone: 'plum', includeThumbnail: false })
-        .setTitle('Lyrics Unavailable')
-        .setDescription('Could not reach LRCLIB right now. Please try again in a moment.');
-      await interaction.editReply({ embeds: [errEmbed] });
+      logger.warn('Lyrics', `LRCLIB lookup failed for "${searchQuery}" (${artistHint ?? 'no artist'}): ${error.message}`);
+      await interaction.editReply({ embeds: [buildLyricsErrorEmbed(error)] });
       return;
     }
 
     if (!result) {
-      const notFoundEmbed = createVol07Embed({ tone: 'plum', includeThumbnail: false })
-        .setTitle('Lyrics Not Found')
-        .setDescription(`No lyrics were found on LRCLIB for \`${truncate(searchQuery, 80)}\`.`);
-      await interaction.editReply({ embeds: [notFoundEmbed] });
+      await interaction.editReply({ embeds: [buildLyricsNotFoundEmbed(searchQuery, artistHint)] });
       return;
     }
 
-    if (result.instrumental && !result.plainLyrics && !result.syncedLyrics) {
-      const instEmbed = createVol07Embed({ tone: 'silver', includeThumbnail: false })
-        .setTitle(`${truncate(result.title, 70)} — Instrumental`)
-        .setDescription(`*${truncate(result.artist, 60)}* — This track is marked as instrumental on LRCLIB.`);
-      await interaction.editReply({ embeds: [instEmbed] });
+    if (result.instrumental && !result.hasPlain && !result.hasSynced) {
+      await interaction.editReply({ embeds: [buildInstrumentalEmbed(result)] });
       return;
     }
 
-    const useSynced = Boolean(preferSynced && result.syncedLyrics);
-    const lines = useSynced
-      ? formatSyncedLyrics(result.syncedLyrics)
-      : result.plainLyrics
-        ? result.plainLyrics.split(/\r?\n/)
-        : formatSyncedLyrics(result.syncedLyrics);
+    const elapsedSec = usingCurrentTrack ? queue?.getElapsedSeconds() ?? null : null;
+    const { sessionId, session } = createLyricsSession(result, {
+      preferSynced: syncedOption,
+      guildId: usingCurrentTrack ? interaction.guildId : null,
+      trackKey: usingCurrentTrack ? buildTrackSyncKey(currentTrack) : null,
+      elapsedSec,
+    });
 
-    const pages = paginateLines(lines, 3200);
-    const sessionId = crypto.randomBytes(6).toString('hex');
-    const session = {
-      title: result.title,
-      artist: result.artist,
-      album: result.album,
-      source: result.source,
-      synced: useSynced || (!result.plainLyrics && Boolean(result.syncedLyrics)),
-      pages,
-    };
-    saveLyricsSession(sessionId, session);
-
-    await interaction.editReply(buildLyricsMessage(session, sessionId, 0));
+    await interaction.editReply(buildLyricsMessage(session, sessionId));
   },
 };

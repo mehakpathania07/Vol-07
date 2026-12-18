@@ -59,6 +59,7 @@ export function initDatabase(customPath = null) {
       track_id TEXT,
       title TEXT NOT NULL,
       artist TEXT NOT NULL,
+      album TEXT,
       duration_sec INTEGER NOT NULL DEFAULT 0,
       artwork_url TEXT,
       permalink TEXT,
@@ -72,6 +73,12 @@ export function initDatabase(customPath = null) {
     CREATE INDEX IF NOT EXISTS idx_playlists_guild ON playlists (guild_id);
     CREATE INDEX IF NOT EXISTS idx_playlist_tracks_playlist ON playlist_tracks (playlist_id, position);
   `);
+
+  // Non-destructive migration for existing SQLite databases created before album metadata was added
+  const cols = db.prepare('PRAGMA table_info(playlist_tracks)').all();
+  if (!cols.some((col) => col.name === 'album')) {
+    db.exec('ALTER TABLE playlist_tracks ADD COLUMN album TEXT');
+  }
 
   dbInstance = db;
   logger.info('Database', `SQLite initialized (${dbPath === ':memory:' ? 'in-memory' : dbPath}).`);
@@ -207,7 +214,7 @@ export function getPlaylistByName(guildId, name) {
 
   const tracks = db
     .prepare(
-      `SELECT id, position, provider, track_id AS trackId, title, artist,
+      `SELECT id, position, provider, track_id AS trackId, title, artist, album,
               duration_sec AS duration, artwork_url AS artworkUrl,
               permalink, stream_url AS streamUrl, genre, added_by AS addedBy
        FROM playlist_tracks
@@ -239,9 +246,9 @@ export function addTrackToPlaylist(guildId, name, track, userId) {
 
   db.prepare(
     `INSERT INTO playlist_tracks (
-       playlist_id, position, provider, track_id, title, artist,
+       playlist_id, position, provider, track_id, title, artist, album,
        duration_sec, artwork_url, permalink, stream_url, genre, added_by
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     playlist.id,
     nextPosition,
@@ -249,6 +256,7 @@ export function addTrackToPlaylist(guildId, name, track, userId) {
     track.id ?? null,
     track.title,
     track.artist ?? 'Unknown Artist',
+    track.album ?? null,
     Math.max(0, Math.round(track.duration ?? 0)),
     track.artworkUrl ?? null,
     track.permalink ?? null,

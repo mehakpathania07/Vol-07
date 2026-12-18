@@ -7,11 +7,15 @@ import {
   listPlaylists,
   removeTrackFromPlaylist,
 } from '../../database/db.js';
-import { searchTracks } from '../../providers/music/musicProvider.js';
+import { searchAndMatchTracks } from '../../providers/music/musicProvider.js';
 import { musicManager } from '../../services/musicManager.js';
 import { createBrandIconAttachment, createVol07Embed } from '../../utils/embedBuilder.js';
 import { formatDuration, paginateLines, truncate } from '../../utils/format.js';
-import { bindQueueNotifications, buildNowPlayingMessage } from '../../utils/nowPlayingUI.js';
+import {
+  bindQueueNotifications,
+  buildExactMatchNotFoundMessage,
+  buildNowPlayingMessage,
+} from '../../utils/nowPlayingUI.js';
 import { validateJoinableVoiceChannel } from '../../utils/voiceGuard.js';
 
 export default {
@@ -240,15 +244,24 @@ export default {
       let track = null;
       if (query) {
         await interaction.deferReply();
+        let matchResult;
         try {
-          const results = await searchTracks(query, 1);
-          track = results[0] ?? null;
+          matchResult = await searchAndMatchTracks(query, { maxResults: 5 });
         } catch (error) {
           await interaction.editReply({ content: error.message || 'Could not resolve track.' });
           return;
         }
+        track = matchResult.directTrack ?? matchResult.exact[0] ?? matchResult.candidates[0] ?? null;
         if (!track) {
-          await interaction.editReply({ content: `No playable tracks matched \`${truncate(query, 80)}\`.` });
+          await interaction.editReply(
+            buildExactMatchNotFoundMessage({
+              parsed: matchResult.parsed,
+              providersSearched: matchResult.providersSearched,
+              filteredReasons: matchResult.filteredReasons,
+              totalScanned: matchResult.totalScanned,
+              allowVariants: false,
+            })
+          );
           return;
         }
       } else {
@@ -344,6 +357,7 @@ export default {
         id: t.trackId ?? t.streamUrl,
         title: t.title,
         artist: t.artist,
+        album: t.album ?? null,
         duration: t.duration,
         artworkUrl: t.artworkUrl,
         permalink: t.permalink,
