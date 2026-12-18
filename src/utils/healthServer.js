@@ -15,9 +15,11 @@ function escapeHtml(value) {
 function renderStatusPage(state) {
   const discordLabel = state.discordConnected
     ? `Connected (${state.botTag ?? 'online'})`
-    : state.credentialsConfigured
-      ? 'Connecting to Discord Gateway...'
-      : 'Waiting for DISCORD_TOKEN and DISCORD_CLIENT_ID';
+    : state.discordError
+      ? state.discordError
+      : state.credentialsConfigured
+        ? 'Connecting to Discord Gateway...'
+        : 'Waiting for DISCORD_TOKEN and DISCORD_CLIENT_ID';
 
   const voiceLabel = state.voiceReady
     ? `Ready (${state.opusBackend} / libsodium / ffmpeg)`
@@ -197,6 +199,7 @@ export function startHealthServer(port, getStatus) {
         tagline: BRAND.tagline,
         discordConnected: state.discordConnected,
         credentialsConfigured: state.credentialsConfigured,
+        discordError: state.discordError ?? null,
         voiceDependenciesReady: state.voiceReady,
         commandsLoaded: state.commands,
         uptimeSeconds: Math.floor(state.uptimeSeconds),

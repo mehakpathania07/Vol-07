@@ -10,10 +10,27 @@ import { getVoiceDependencyStatus, verifyVoiceDependencies } from './src/utils/v
 let client = null;
 let healthServer = null;
 let loadedCommandNames = [];
+let discordError = null;
 
 const withHealthServer =
   process.argv.includes('--with-health-server') || env.PORT !== null;
-const healthPort = env.PORT ?? 3000;
+const portArg = process.argv.find((arg) => arg.startsWith('--port='));
+const parsedPortArg = portArg ? Number.parseInt(portArg.slice('--port='.length), 10) : null;
+const healthPort =
+  parsedPortArg && Number.isInteger(parsedPortArg) && parsedPortArg > 0 && parsedPortArg <= 65535
+    ? parsedPortArg
+    : (env.PORT ?? 3000);
+
+function describeLoginError(error) {
+  const code = error?.code ?? '';
+  if (code === 'TokenInvalid') {
+    return 'Invalid DISCORD_TOKEN. Copy the current Bot Token from the Discord Developer Portal (Bot -> Reset Token) and update your secret/env.';
+  }
+  if (code === 'DisallowedIntents') {
+    return 'Discord rejected the bot intents (DisallowedIntents). Check the Bot settings in the Discord Developer Portal.';
+  }
+  return `Discord login failed (${code || 'error'}). Check your bot credentials and network connectivity.`;
+}
 
 async function bootstrap() {
   logger.info('Boot', `Initializing ${BRAND.name} (${BRAND.tagline})...`);
@@ -28,6 +45,7 @@ async function bootstrap() {
         discordConnected: Boolean(client?.isReady()),
         botTag: client?.user?.tag ?? null,
         credentialsConfigured: envError === null,
+        discordError,
         voiceChecked: voice.checked,
         voiceReady: voice.ready,
         opusBackend: voice.opusBackend,
@@ -49,6 +67,7 @@ async function bootstrap() {
   // Validate Discord credentials before connecting to the Gateway
   if (envError) {
     if (withHealthServer) {
+      discordError = 'Missing or placeholder DISCORD_TOKEN / DISCORD_CLIENT_ID.';
       logger.warn(
         'Boot',
         `${envError}\nHealth server remains active on port ${healthPort}; Discord login skipped until credentials are set.`
@@ -58,7 +77,20 @@ async function bootstrap() {
     throw new Error(envError);
   }
 
-  await client.login(env.DISCORD_TOKEN);
+  try {
+    await client.login(env.DISCORD_TOKEN);
+    discordError = null;
+  } catch (error) {
+    if (withHealthServer) {
+      discordError = describeLoginError(error);
+      logger.error(
+        'Gateway',
+        `${discordError}\nHealth server remains active on port ${healthPort}.`
+      );
+      return;
+    }
+    throw error;
+  }
 }
 
 async function shutdown(signal) {
