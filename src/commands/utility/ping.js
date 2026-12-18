@@ -42,7 +42,7 @@ export default {
     const iconAttachment = createBrandIconAttachment();
     const embed = createVol07Embed({ tone: 'lime' })
       .setTitle(`${BRAND.name}  //  SYSTEM TELEMETRY`)
-      .setDescription('```ansi\n\u001b[1;35mSIGNAL LOCKED\u001b[0m  •  Phase 1 core online\n```')
+      .setDescription('```ansi\n\u001b[1;35mSIGNAL LOCKED\u001b[0m  •  All systems online\n```')
       .addFields(
         {
           name: 'Gateway Heartbeat',

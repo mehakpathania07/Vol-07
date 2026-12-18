@@ -2,18 +2,19 @@ import { SlashCommandBuilder } from 'discord.js';
 import { BRAND } from '../../config/brand.js';
 import { createBrandIconAttachment, createVol07Embed } from '../../utils/embedBuilder.js';
 
+const CATEGORY_ORDER = ['music', 'lyrics', 'playlists', 'utility'];
 const CATEGORY_LABELS = Object.freeze({
+  music: 'Music Playback & Queue',
+  lyrics: 'Lyrics (LRCLIB)',
+  playlists: 'Saved Playlists (SQLite)',
   utility: 'Core & Diagnostics',
-  music: 'Playback & Queue',
-  lyrics: 'Lyrics & Karaoke',
-  playlists: 'Saved Playlists',
 });
 
 export default {
   category: 'utility',
   data: new SlashCommandBuilder()
     .setName('help')
-    .setDescription('Browse active VOL-07 commands and planned modules.')
+    .setDescription('Browse all active VOL-07 commands and usage details.')
     .addStringOption((option) =>
       option
         .setName('command')
@@ -52,7 +53,7 @@ export default {
         const notFoundEmbed = createVol07Embed({ tone: 'plum' })
           .setTitle(`${BRAND.name}  //  COMMAND NOT FOUND`)
           .setDescription(
-            `No active command matches \`/${requestedName}\`.\nRun \`/help\` without arguments to view the active index.`
+            `No active command matches \`/${requestedName}\`.\nRun \`/help\` without arguments to view all active commands.`
           );
 
         await interaction.reply({
@@ -90,37 +91,29 @@ export default {
     const embed = createVol07Embed({ tone: 'lavender' })
       .setTitle(`${BRAND.name}  —  ${BRAND.tagline}`)
       .setDescription(
-        'Phase 1 core foundation is active.\n' +
-          'Music playback, lyrics, and playlists are **not implemented yet**.'
+        'Discord music bot powered by **Audius** (optional **Jamendo**), **LRCLIB** lyrics, and **SQLite** playlists.\n' +
+          'Direct public audio links (`.mp3`, `.ogg`, `.wav`, `.flac`) are also supported. YouTube/Spotify scraping is not used.'
       );
 
-    if (grouped.size === 0) {
-      embed.addFields({
-        name: 'Active Commands',
-        value: 'No commands are currently loaded.',
-        inline: false,
-      });
-    } else {
-      const sortedCategories = [...grouped.entries()].sort(([a], [b]) => a.localeCompare(b));
-      for (const [category, commands] of sortedCategories) {
-        const label = CATEGORY_LABELS[category] ?? category;
-        const list = commands
-          .sort((a, b) => a.data.name.localeCompare(b.data.name))
-          .map((cmd) => `**\`/${cmd.data.name}\`** — ${cmd.data.description}`)
-          .join('\n');
-
-        embed.addFields({ name: label, value: list, inline: false });
-      }
-    }
-
-    embed.addFields({
-      name: 'Planned Modules (Not Yet Implemented)',
-      value:
-        '• **Playback & Queue** — `/play`, `/search`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/volume`, `/shuffle`, `/repeat`, `/autoplay`, `/nowplaying`\n' +
-        '• **Lyrics & Karaoke** — `/lyrics`, `/karaoke`\n' +
-        '• **Playlists** — `/playlist` (SQLite persistence)',
-      inline: false,
+    const sortedCategories = [...grouped.keys()].sort((a, b) => {
+      const ai = CATEGORY_ORDER.indexOf(a);
+      const bi = CATEGORY_ORDER.indexOf(b);
+      if (ai === -1 && bi === -1) return a.localeCompare(b);
+      if (ai === -1) return 1;
+      if (bi === -1) return -1;
+      return ai - bi;
     });
+
+    for (const category of sortedCategories) {
+      const commands = grouped.get(category);
+      const label = CATEGORY_LABELS[category] ?? category;
+      const list = commands
+        .sort((a, b) => a.data.name.localeCompare(b.data.name))
+        .map((cmd) => `**\`/${cmd.data.name}\`** — ${cmd.data.description}`)
+        .join('\n');
+
+      embed.addFields({ name: label, value: list, inline: false });
+    }
 
     await interaction.reply({
       embeds: [embed],

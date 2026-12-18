@@ -3,6 +3,8 @@ import { BRAND } from './src/config/brand.js';
 import { createDiscordClient } from './src/core/client.js';
 import { loadCommands } from './src/core/commandLoader.js';
 import { loadEvents } from './src/core/eventLoader.js';
+import { closeDatabase, initDatabase } from './src/database/db.js';
+import { musicManager } from './src/services/musicManager.js';
 import { startHealthServer } from './src/utils/healthServer.js';
 import { logger } from './src/utils/logger.js';
 import { getVoiceDependencyStatus, verifyVoiceDependencies } from './src/utils/voiceCheck.js';
@@ -24,7 +26,7 @@ const healthPort =
 function describeLoginError(error) {
   const code = error?.code ?? '';
   if (code === 'TokenInvalid') {
-    return 'Invalid DISCORD_TOKEN. Copy the current Bot Token from the Discord Developer Portal (Bot -> Reset Token) and update your secret/env.';
+    return 'Invalid DISCORD_TOKEN. Paste the current Bot Token from Discord Developer Portal (Bot -> Reset Token, not the Client Secret) into AI Studio Secrets or Railway Variables.';
   }
   if (code === 'DisallowedIntents') {
     return 'Discord rejected the bot intents (DisallowedIntents). Check the Bot settings in the Discord Developer Portal.';
@@ -34,6 +36,9 @@ function describeLoginError(error) {
 
 async function bootstrap() {
   logger.info('Boot', `Initializing ${BRAND.name} (${BRAND.tagline})...`);
+
+  // Initialize persistent SQLite database (built-in node:sqlite)
+  initDatabase();
 
   const envError = getEnvValidationError();
 
@@ -96,12 +101,14 @@ async function bootstrap() {
 async function shutdown(signal) {
   logger.warn('Shutdown', `Received ${signal}. Closing services...`);
   try {
+    musicManager.destroyAll();
     if (healthServer) {
       await new Promise((resolve) => healthServer.close(() => resolve()));
     }
     if (client) {
       await client.destroy();
     }
+    closeDatabase();
     logger.info('Shutdown', `${BRAND.name} exited cleanly.`);
     process.exit(0);
   } catch (error) {

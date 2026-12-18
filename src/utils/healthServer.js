@@ -133,8 +133,7 @@ function renderStatusPage(state) {
         </div>
       </div>
       <p class="note">
-        This HTTP endpoint is a lightweight health check for the VOL-07 Discord bot process (Phase 1 foundation).
-        Music playback, lyrics, and playlists are not implemented yet.
+        This HTTP endpoint is a lightweight health check for the VOL-07 Discord music bot process.
       </p>
       <div class="rows">
         <div class="row">
